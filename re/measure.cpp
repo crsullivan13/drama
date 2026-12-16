@@ -19,6 +19,7 @@
 #include <iterator>
 #include <math.h>
 #include <dirent.h>
+#include <errno.h>
 #include <sys/stat.h>
 #include <fstream>
 #include <sched.h>
@@ -165,6 +166,10 @@ uint64_t rdtsc() {
     asm volatile("isb");
     asm volatile("mrs %0, cntvct_el0" : "=r" (virtual_timer_value));
     return virtual_timer_value;
+#elif defined(__riscv)
+    uint64_t cycles;
+    asm volatile("csrr %0, cycle":"=r"(cycles));
+    return cycles;
 #else
     uint64_t a, d;
     asm volatile ("xor %%rax, %%rax\n" "cpuid"::: "rax", "rbx", "rcx", "rdx");
@@ -177,6 +182,8 @@ uint64_t rdtsc() {
 // ----------------------------------------------
 uint64_t rdtsc2() {
 #if defined(__aarch64__)
+    return rdtsc();
+#elif defined(__riscv)
     return rdtsc();
 #else
     uint64_t a, d;
@@ -191,6 +198,9 @@ uint64_t rdtsc2() {
 static inline void clflush(volatile void *p) {
 #if defined(__aarch64__)
     asm volatile("DC CIVAC, %[ad]" : : [ad] "r" (p) : "memory");
+#elif defined(__riscv)
+    register uint64_t x13 asm("x13") = reinterpret_cast<uint64_t>(p);
+    asm volatile(".word 0x0026a00f" :: "r"(x13) : "memory");
 #else
     asm volatile("clflush (%0)" : : "r" (p) : "memory");
 #endif
@@ -240,6 +250,8 @@ uint64_t getSingleTimingUnscaled(pointer addr, size_t outer, size_t inner) {
         clflush(p);
 #if defined(__aarch64__)
         asm volatile("dsb sy" ::: "memory");
+#elif defined(__riscv)
+        asm volatile("fence rw, rw");
 #else
         asm volatile("mfence" ::: "memory");
 #endif
@@ -250,6 +262,8 @@ uint64_t getSingleTimingUnscaled(pointer addr, size_t outer, size_t inner) {
             clflush(p);
 #if defined(__aarch64__)
             asm volatile("dsb sy" ::: "memory");
+#elif defined(__riscv)
+            asm volatile("fence rw, rw");
 #else
             asm volatile("mfence" ::: "memory");
 #endif
@@ -1503,11 +1517,19 @@ static drama::BankSets read_sets(const std::vector<std::string>& inputs) {
 static uint64_t l1d_set_mask = 0;
 static bool l1d_filter_enabled = false;
 static bool enable_l1d_filter = true;
+static uint64_t l1d_set_mask_override = 0; // nonzero: set via -l, skip sysfs
 
 static void init_l1d_set_mask(int cpu)
 {
     l1d_set_mask = 0;
     l1d_filter_enabled = false;
+    if (l1d_set_mask_override) {
+        l1d_set_mask = l1d_set_mask_override;
+        l1d_filter_enabled = true;
+        logInfo("CPU %d L1D: using set mask 0x%llx from -l\n",
+                cpu, (unsigned long long)l1d_set_mask);
+        return;
+    }
     const std::string cache_path = "/sys/devices/system/cpu/cpu" +
                                    std::to_string(cpu) + "/cache";
     DIR *cache_dir = opendir(cache_path.c_str());
@@ -1543,7 +1565,7 @@ static void init_l1d_set_mask(int cpu)
     }
     if (!l1d_filter_enabled) {
         logWarning("Cannot determine L1D set bits for CPU %d from sysfs; "
-                   "same-L1D-set filtering disabled\n", cpu);
+                   "same-L1D-set filtering disabled (pass -l <mask> to set it)\n", cpu);
     }
 }
 
@@ -1574,6 +1596,7 @@ void usage()
     printf("  -A                  Automatically discover range/bit-selected mapping regions\n");
     printf("  -R <start:end>      Restrict to an inclusive physical range (repeatable, hex or decimal)\n");
     printf("  -I <file|dir>       Solve saved same-bank set files or a directory of set*.txt without measuring (repeatable; accepts trailing files/globs)\n");
+    printf("  -l <set_mask>       L1D set-index mask on physical addresses, e.g. 0xfc0 for 64 sets x 64B (default: from sysfs)\n");
     printf("  -L                  Disable same-L1D-set filtering\n");
     printf("  -V                  Disable set validation\n");
     printf("  -G                  Disable bank-group / channel hierarchy detection\n");
@@ -1611,7 +1634,7 @@ int main(int argc, char *argv[]) {
     }
     printf("\n");
 
-    while ((c = getopt(argc, argv, "b:c:e:r:g:m:i:j:k:s:q:t:T:v:f:n:R:I:P:ALVDGh")) != -1) {
+    while ((c = getopt(argc, argv, "b:c:e:r:g:m:i:j:k:s:q:t:T:v:f:n:R:I:P:l:ALVDGh")) != -1) {
         switch (c) {
         case 'b':
             g_start_bit = atoi(optarg);
@@ -1691,6 +1714,20 @@ int main(int argc, char *argv[]) {
         case 'P':
             probe_map_file = optarg;
             break;
+        case 'l': {
+            char *end = nullptr;
+            errno = 0;
+            const unsigned long long mask = strtoull(optarg, &end, 0);
+            // Must be a nonzero contiguous run of bits at or above the 64B line offset.
+            const unsigned long long low = mask & (~mask + 1);
+            if (errno || end == optarg || *end != '\0' || mask == 0 ||
+                (mask & 0x3f) != 0 || ((mask + low) & mask) != 0) {
+                fprintf(stderr, "Invalid -l L1D set mask: %s (expected a contiguous bit mask above bit 5, e.g. 0xfc0)\n", optarg);
+                return 1;
+            }
+            l1d_set_mask_override = mask;
+            break;
+        }
         case 'L':
             enable_l1d_filter = false;
             break;
